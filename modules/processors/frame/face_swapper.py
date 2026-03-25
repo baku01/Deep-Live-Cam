@@ -278,11 +278,12 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     ):
         return temp_frame
 
-    # Store a copy of the original frame before swapping for opacity blending
+    # Store a copy of the original frame before swapping for opacity blending and mouth mask
     opacity = getattr(modules.globals, "opacity", 1.0)
     opacity = max(0.0, min(1.0, opacity))
-    # Only copy if opacity < 1.0 to save memory
-    original_frame = temp_frame if opacity >= 1.0 else temp_frame.copy()
+    mouth_mask_enabled = getattr(modules.globals, "mouth_mask", False)
+    # Always copy if mouth mask is enabled (we need the unmodified original for mouth cutout)
+    original_frame = temp_frame.copy() if (opacity < 1.0 or mouth_mask_enabled) else temp_frame
 
     # Pre-swap Input Check with optimization
     if temp_frame.dtype != np.uint8:
@@ -348,31 +349,23 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     # --- Post-swap Processing (Masking, Opacity, etc.) ---
     # Now, work with the guaranteed uint8 'swapped_frame'
 
-    if getattr(modules.globals, "mouth_mask", False):  # Check if mouth_mask is enabled
+    if mouth_mask_enabled: # Check if mouth_mask is enabled
         # Create a mask for the target face
-        face_mask = create_face_mask(
-            target_face, temp_frame
-        )  # Use temp_frame (original shape) for mask creation geometry
+        face_mask = create_face_mask(target_face, original_frame) # Use original_frame for mask creation geometry
 
-        # Create the mouth mask using original geometry
+        # Create the mouth mask using the ORIGINAL frame (before swap) for cutout
         mouth_mask, mouth_cutout, mouth_box, lower_lip_polygon = (
-            create_lower_mouth_mask(
-                target_face, temp_frame
-            )  # Use temp_frame (original) for cutout
+            create_lower_mouth_mask(target_face, original_frame) # Use original_frame for real mouth cutout
         )
 
         # Apply the mouth area only if mouth_cutout exists
-        if mouth_cutout is not None and mouth_box != (
-            0,
-            0,
-            0,
-            0,
-        ):  # Add check for valid box
+        if mouth_cutout is not None and mouth_box != (0,0,0,0):
             # Apply mouth area (from original) onto the 'swapped_frame'
             swapped_frame = apply_mouth_area(
                 swapped_frame, mouth_cutout, mouth_box, face_mask, lower_lip_polygon
             )
 
+            # Draw bounding box only while slider is being dragged
             if getattr(modules.globals, "show_mouth_mask_box", False):
                 mouth_mask_data = (
                     mouth_mask,
@@ -1118,10 +1111,10 @@ def create_lower_mouth_mask(
         # print("Warning: Invalid or insufficient landmarks for mouth mask.")
         return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-    try:  # Wrap main logic in try-except
-        # Use outer mouth landmarks (52-63) to capture the lips only
-        # This avoids including the chin/jawline, preserving the face shape from the swap
-        lower_lip_order = list(range(52, 64))
+    try: # Wrap main logic in try-except
+        # Use outer mouth landmarks (52-71) to capture the full mouth area
+        # This covers both upper and lower lips for proper mouth preservation
+        lower_lip_order = list(range(52, 72))
 
         # Check if all indices are valid for the loaded landmarks (already partially done by < 106 check)
         if max(lower_lip_order) >= landmarks.shape[0]:
@@ -1140,9 +1133,18 @@ def create_lower_mouth_mask(
             # print("Warning: Could not calculate valid center for mouth mask.")
             return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-        mask_down_size = getattr(modules.globals, "mask_down_size", 0.1)  # Default 0.1
-        expansion_factor = 1 + mask_down_size
-        expanded_landmarks = (lower_lip_landmarks - center) * expansion_factor + center
+        mouth_mask_size = getattr(modules.globals, "mouth_mask_size", 0.0) # 0-100 slider
+        # 0=tight lip outline, 50=covers mouth area, 100=mouth to chin
+        expansion_factor = 1 + (mouth_mask_size / 100.0) * 2.5
+
+        # Expand landmarks from center, with extra downward bias toward chin
+        offsets = lower_lip_landmarks - center
+        # Add extra downward expansion for points below center (toward chin)
+        chin_bias = 1 + (mouth_mask_size / 100.0) * 1.5  # extra vertical stretch downward
+        scale_y = np.where(offsets[:, 1] > 0, expansion_factor * chin_bias, expansion_factor)
+        expanded_landmarks = lower_lip_landmarks.copy()
+        expanded_landmarks[:, 0] = center[0] + offsets[:, 0] * expansion_factor
+        expanded_landmarks[:, 1] = center[1] + offsets[:, 1] * scale_y
 
         # Ensure landmarks are finite after adjustments
         if not np.all(np.isfinite(expanded_landmarks)):
@@ -1264,8 +1266,8 @@ def draw_mouth_mask_visualization(
         print(f"Error drawing polygon for visualization: {e}")  # Optional debug
         pass
 
-    # Optional: Draw bounding box (red rectangle)
-    # cv2.rectangle(vis_frame, (min_x, min_y), (max_x, max_y), (0, 0, 255), 1)
+    # Draw bounding box (red rectangle)
+    cv2.rectangle(vis_frame, (min_x, min_y), (max_x, max_y), (0, 0, 255), 2)
 
     # Optional: Add labels
     label_pos_y = (
@@ -1387,18 +1389,15 @@ def apply_mouth_area(
             # print(f"Warning: Unexpected error during color transfer: {ct_gen_e}")
             pass
         # --- End Color Correction ---
-
         # --- Mask Creation ---
-        # Create a mask based *specifically* on the mouth_polygon, relative to the ROI
+        # Create a mask based on the mouth_polygon, relative to the ROI
         polygon_mask_roi = np.zeros(roi.shape[:2], dtype=np.uint8)
-        # Adjust polygon coordinates relative to the ROI's top-left corner
         adjusted_polygon = mouth_polygon - [min_x, min_y]
-        # Draw the filled polygon on the ROI mask
         cv2.fillPoly(polygon_mask_roi, [adjusted_polygon.astype(np.int32)], 255)
 
         # Feather the polygon mask (Gaussian blur)
         mask_feather_ratio = getattr(
-            modules.globals, "mask_feather_ratio", 12
+            modules.globals, mask_feather_ratio, 12
         )  # Default 12
         # Calculate feather amount based on the smaller dimension of the box
         feather_base_dim = min(box_width, box_height)
@@ -1439,12 +1438,28 @@ def apply_mouth_area(
 
         # Expand mask to 3 channels for blending (ensure it matches image channels)
         if len(frame.shape) == 3 and frame.shape[2] == 3:
-            combined_mask_3channel = combined_mask[:, :, np.newaxis]
+            mask_3ch = feathered_polygon_mask[:, :, np.newaxis]
+            # mask_3ch is already float [0,1]
+            inv_mask = 1.0 - mask_3ch
 
-            # Ensure data types are compatible for blending
-            # float32 provides sufficient precision for 8-bit image blending
-            combined_mask_f32 = combined_mask_3channel.astype(np.float32)
-            inv_mask = np.float32(1.0) - combined_mask_f32
+            # Also need combined_mask in 3ch
+            combined_mask_f32 = combined_mask[:, :, np.newaxis]
+            
+            # Blend: (original_mouth * combined_mask) + (swapped_face_roi * (1 - combined_mask))
+            blended_roi = color_corrected_mouth * combined_mask_f32 + roi * inv_mask
+
+            # Place the blended ROI back into the frame
+            frame[min_y:max_y, min_x:max_x] = blended_roi.astype(np.uint8)
+        else:
+            # print("Warning: Cannot apply mouth mask blending, frame is not 3-channel BGR.")
+            pass  # Don't modify frame if it's not BGR
+        if len(frame.shape) == 3 and frame.shape[2] == 3:
+            mask_3ch = feathered_mask[:, :, np.newaxis].astype(np.float32)
+            inv_mask = 1.0 - mask_3ch
+
+            # Blend: (original_mouth * mask) + (swapped_face * (1 - mask))
+            blended_roi = (resized_mouth_cutout.astype(np.float32) * mask_3ch +
+                           roi.astype(np.float32) * inv_mask)
 
             # Blend: (original_mouth * combined_mask) + (swapped_face_roi * (1 - combined_mask))
             blended_roi = color_corrected_mouth * combined_mask_f32 + roi * inv_mask

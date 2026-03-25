@@ -15,10 +15,6 @@ import modules.globals
 TEMP_FILE = "temp.mp4"
 TEMP_DIRECTORY = "temp"
 
-# monkey patch ssl for mac
-if platform.system().lower() == "darwin":
-    ssl._create_default_https_context = ssl._create_unverified_context
-
 
 def run_ffmpeg(args: List[str]) -> bool:
     """Run ffmpeg with hardware acceleration and optimized settings."""
@@ -313,10 +309,17 @@ def conditional_download(download_directory_path: str, urls: List[str]) -> None:
         )
         temp_download_file_path = download_file_path + ".part"
 
+        # Prepare SSL context for macOS
+        ctx = None
+        if platform.system().lower() == "darwin":
+            ctx = ssl._create_unverified_context()
+
+        # Check expected size
         expected_total = 0
         try:
-            with urllib.request.urlopen(url) as request:  # type: ignore[attr-defined]
-                expected_total = int(request.headers.get("Content-Length", 0))
+            req = urllib.request.Request(url)
+            with urllib.request.urlopen(req, context=ctx) as response:
+                expected_total = int(response.headers.get("Content-Length", 0))
         except Exception:
             expected_total = 0
 
@@ -333,23 +336,28 @@ def conditional_download(download_directory_path: str, urls: List[str]) -> None:
         if os.path.exists(temp_download_file_path):
             os.remove(temp_download_file_path)
 
-        request = urllib.request.urlopen(url)  # type: ignore[attr-defined]
-        total = int(request.headers.get("Content-Length", 0))
-        with tqdm(
-            total=total,
-            desc="Downloading",
-            unit="B",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as progress:
-            urllib.request.urlretrieve(  # type: ignore[attr-defined]
-                url,
-                temp_download_file_path,
-                reporthook=lambda count, block_size, total_size: progress.update(block_size),
-            )
+        # Download with progress bar
+        req = urllib.request.Request(url)
+        with urllib.request.urlopen(req, context=ctx) as response:
+            total = int(response.headers.get("Content-Length", 0))
+            with tqdm(
+                total=total,
+                desc="Downloading",
+                unit="B",
+                unit_scale=True,
+                unit_divisor=1024,
+            ) as progress:
+                with open(temp_download_file_path, "wb") as f:
+                    while True:
+                        buffer = response.read(8192)
+                        if not buffer:
+                            break
+                        f.write(buffer)
+                        progress.update(len(buffer))
 
         if total > 0 and os.path.getsize(temp_download_file_path) != total:
-            os.remove(temp_download_file_path)
+            if os.path.exists(temp_download_file_path):
+                os.remove(temp_download_file_path)
             raise RuntimeError(f"Download incomplete for {download_file_path}")
 
         os.replace(temp_download_file_path, download_file_path)
